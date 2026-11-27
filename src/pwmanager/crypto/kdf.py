@@ -14,10 +14,10 @@ from argon2.low_level import Type, hash_secret_raw
 KEY_LEN = 32  # 256-bit key for AES-256
 SALT_LEN = 16  # 128-bit salt
 
-# OWASP baseline starting point; retune after benchmarking (see
+# Tuned in Checkpoint 3 (above the OWASP baseline of 19-64 MiB; see
 # docs/design-decisions.md, section 3).
-DEFAULT_TIME_COST = 3
-DEFAULT_MEMORY_COST_KIB = 65536  # 64 MB
+DEFAULT_TIME_COST = 4
+DEFAULT_MEMORY_COST_KIB = 262144  # 256 MiB (~0.2 s on an M-series Mac; see report)
 DEFAULT_PARALLELISM = 4
 
 # Sanity bounds applied to KDF parameters read from a vault file. The

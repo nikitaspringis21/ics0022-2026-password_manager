@@ -1,0 +1,68 @@
+"""Structured audit log: key events recorded, secrets never written."""
+import json
+import os
+import stat
+
+import pytest
+
+from pwmanager import audit, cli
+from tests.conftest import MASTER, USER
+
+ENTRY_PW = "Entry-Pa55word-zq81"
+
+
+def _events(vault_path):
+    with open(audit.log_path_for(vault_path)) as f:
+        return [json.loads(line) for line in f]
+
+
+@pytest.fixture
+def run(new_vault, prompts):
+    def _run(*argv, master=MASTER, user=USER, then=()):
+        prompts.extend([master, *then])
+        return cli.main(["--user", user, "--vault", new_vault, *argv])
+    return _run
+
+
+def test_key_events_logged_as_json(new_vault, prompts, run, monkeypatch):
+    assert run("add", "GitHub", "--username", "octocat", "--notes", "private note",
+               then=[ENTRY_PW, ENTRY_PW]) == 0
+    assert run("show", "GitHub") == 0
+    monkeypatch.setattr("builtins.input", lambda p: "y")
+    assert run("delete", "GitHub") == 0
+    assert run("list", master="wrong-0", then=["wrong-1", "wrong-2"]) == 1
+    assert run("list", user="bob") == 1
+
+    assert "internal_error" not in [e["event"] for e in _events(new_vault)]
+    events = [e["event"] for e in _events(new_vault)]
+    for expected in ("unlock_success", "entry_added", "entry_viewed", "entry_deleted",
+                     "unlock_failed", "access_denied", "command_failed"):
+        assert expected in events
+    for e in _events(new_vault):
+        assert {"ts", "level", "event"} <= set(e)
+        assert set(e) <= {"ts", "level", *audit.ALLOWED_FIELDS}
+
+
+def test_log_never_contains_secrets_or_entry_data(new_vault, prompts, run):
+    assert run("add", "GitHub", "--username", "octocat", "--url", "https://github.com",
+               "--notes", "n0tes", then=[ENTRY_PW, ENTRY_PW]) == 0
+    assert run("show", "GitHub") == 0
+    with open(audit.log_path_for(new_vault)) as f:
+        text = f.read()
+    for secret in (ENTRY_PW, MASTER, "GitHub", "octocat", "github.com", "n0tes"):
+        assert secret not in text
+
+
+def test_unknown_fields_are_dropped(tmp_path):
+    path = str(tmp_path / "v.json")
+    audit.configure(path)
+    audit.event("x", user="alice", password="leak", title="leak")
+    audit.close()
+    (e,) = _events(path)
+    assert "leak" not in json.dumps(e)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_log_file_is_owner_only(new_vault, run):
+    run("list")
+    assert stat.S_IMODE(os.stat(audit.log_path_for(new_vault)).st_mode) == 0o600

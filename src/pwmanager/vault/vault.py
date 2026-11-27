@@ -12,40 +12,94 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from pwmanager.crypto import cipher, kdf
-from pwmanager.models import Entry
+from pwmanager.models import Entry, _now_iso
+from pwmanager.validation import ValidationError, clean_title, clean_user
 
-VAULT_FORMAT_VERSION = 1
+VAULT_FORMAT_VERSION = 2  # v2: owner bound into the authenticated header
 
 
 class VaultError(Exception):
     """User-facing vault error. Messages must never contain secrets."""
 
 
+class AccessDeniedError(VaultError):
+    """The acting user is not allowed to touch this vault or record."""
+
+
 @dataclass
 class Vault:
+    owner: str = ""
     entries: list[Entry] = field(default_factory=list)
+
+    # -- access control ----------------------------------------------------
+    # Every record operation takes the acting `user` and goes through
+    # _authorize / _owned_by, so there is no code path that reads or
+    # changes an entry without an ownership check.
+
+    def _authorize(self, user: str) -> None:
+        if not user or user != self.owner:
+            raise AccessDeniedError("Access denied: this vault belongs to another user.")
+
+    def _owned_by(self, user: str) -> list[Entry]:
+        self._authorize(user)
+        return [e for e in self.entries if e.owner == user]
+
+    def _find(self, user: str, title: str) -> Optional[Entry]:
+        self._authorize(user)
+        try:
+            title = clean_title(title)  # same normalisation as stored titles
+        except ValidationError as exc:
+            raise VaultError(f"Invalid entry: {exc}") from None
+        entry = next((e for e in self.entries if e.title == title), None)
+        if entry is not None and entry.owner != user:
+            raise AccessDeniedError("Access denied: entry belongs to another user.")
+        return entry
 
     # -- entry operations -------------------------------------------------
 
-    def add_entry(self, entry: Entry) -> None:
-        if not entry.title.strip():
-            raise VaultError("Entry title must not be empty.")
-        if not entry.password:
-            raise VaultError("Entry password must not be empty.")
+    def add_entry(self, user: str, entry: Entry) -> None:
+        self._authorize(user)
+        entry.owner = user
+        try:
+            entry.validate()
+        except ValidationError as exc:
+            raise VaultError(f"Invalid entry: {exc}") from None
         if any(e.title == entry.title for e in self.entries):
-            raise VaultError(f"An entry titled {entry.title!r} already exists.")
+            raise VaultError("An entry with that title already exists.")
         self.entries.append(entry)
 
-    def get_entry(self, title: str) -> Optional[Entry]:
-        return next((e for e in self.entries if e.title == title), None)
+    def get_entry(self, user: str, title: str) -> Optional[Entry]:
+        return self._find(user, title)
 
-    def delete_entry(self, title: str) -> bool:
-        before = len(self.entries)
-        self.entries = [e for e in self.entries if e.title != title]
-        return len(self.entries) != before
+    def update_entry(self, user: str, title: str, /, **changes: str) -> Entry:
+        """Apply `changes` (title/username/password/url/notes) to an
+        entry. All fields are re-validated; on failure nothing changes."""
+        entry = self._find(user, title)
+        if entry is None:
+            raise VaultError("No such entry.")
+        allowed = {"title", "username", "password", "url", "notes"}
+        if not set(changes) <= allowed:
+            raise VaultError("Unknown field.")
+        new_title = changes.get("title", entry.title)
+        if new_title != entry.title and any(e.title == new_title for e in self.entries):
+            raise VaultError("An entry with that title already exists.")
+        candidate = Entry(**{**entry.to_dict(), **changes, "updated_at": _now_iso()})
+        try:
+            candidate.validate()
+        except ValidationError as exc:
+            raise VaultError(f"Invalid entry: {exc}") from None
+        self.entries[self.entries.index(entry)] = candidate
+        return candidate
 
-    def list_titles(self) -> list[str]:
-        return [e.title for e in self.entries]
+    def delete_entry(self, user: str, title: str) -> bool:
+        entry = self._find(user, title)
+        if entry is None:
+            return False
+        self.entries.remove(entry)
+        return True
+
+    def list_titles(self, user: str) -> list[str]:
+        return [e.title for e in self._owned_by(user)]
 
     # -- (de)serialisation to the plaintext-JSON layer ---------------------
 
@@ -54,10 +108,10 @@ class Vault:
         return json.dumps(payload).encode("utf-8")
 
     @classmethod
-    def from_bytes(cls, data: bytes) -> "Vault":
+    def from_bytes(cls, data: bytes, owner: str) -> "Vault":
         try:
             payload = json.loads(data.decode("utf-8"))
-            return cls(entries=[Entry.from_dict(d) for d in payload["entries"]])
+            return cls(owner=owner, entries=[Entry.from_dict(d) for d in payload["entries"]])
         except (ValueError, KeyError, TypeError) as exc:
             # Only reachable if the plaintext authenticated but has an
             # unexpected shape (e.g. written by an incompatible version).
@@ -69,6 +123,7 @@ class Vault:
         """Encrypt this vault into the on-disk envelope format."""
         header = {
             "version": VAULT_FORMAT_VERSION,
+            "owner": self.owner,
             "kdf": kdf_params.to_dict(),
         }
         aad = json.dumps(header, sort_keys=True).encode("utf-8")
@@ -88,7 +143,7 @@ class Vault:
         header, blob = parse_envelope(envelope)
         aad = json.dumps(header, sort_keys=True).encode("utf-8")
         plaintext = cipher.unseal(key, blob, aad)  # DecryptionError on wrong key / tampering
-        return cls.from_bytes(plaintext)
+        return cls.from_bytes(plaintext, header["owner"])
 
 
 def parse_envelope(envelope: dict) -> tuple[dict, cipher.SealedBlob]:
@@ -103,7 +158,8 @@ def parse_envelope(envelope: dict) -> tuple[dict, cipher.SealedBlob]:
     if envelope.get("version") != VAULT_FORMAT_VERSION:
         raise VaultError("Unsupported or missing vault format version.")
     try:
-        header = {"version": envelope["version"], "kdf": envelope["kdf"]}
+        header = {"version": envelope["version"], "owner": clean_user(envelope["owner"]),
+                  "kdf": envelope["kdf"]}
         if envelope["cipher"]["algorithm"] != "AES-256-GCM":
             raise VaultError("Unsupported cipher in vault file.")
         nonce = _b64d(envelope["cipher"]["nonce"])

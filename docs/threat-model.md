@@ -1,4 +1,4 @@
-# Threat Model (updated for Checkpoint 2)
+# Threat Model (updated for Checkpoint 3)
 
 Scope: a single-user, offline, local CLI password manager. Out of scope
 for this checkpoint: multi-device sync, network attacks, and malicious
@@ -65,17 +65,26 @@ interface), each with an intended mitigation and residual risk.
 | I3 | Sensitive data written to application logs or error/debug output | No plaintext secret is ever passed to a logging call; exceptions are caught and re-raised with generic messages before any logging layer |
 | I4 | Command-line arguments containing secrets visible via `ps`/process list | No command accepts a password or secret value as a CLI argument; all secret input goes through interactive prompts |
 | I5 | Malicious/careless entry data (e.g. a "note" containing shell metacharacters) causing injection if ever templated into a shell command | Entries are only ever passed to `subprocess` clipboard calls as argument lists (no `shell=True`), never interpolated into a shell string |
-| I6 | Terminal escape sequences stored in a title/note (e.g. `\x1b[2J`) manipulate the terminal when displayed | All vault-sourced text is sanitised (non-printable characters replaced) before printing |
+| I6 | Terminal escape sequences stored in a title/note (e.g. `\x1b[2J`) manipulate the terminal when displayed | Control characters are rejected on input (validation.py) and any vault-sourced text is additionally sanitised before printing |
+| I7 | Malformed or oversized input (huge notes, `javascript:` URLs, NUL bytes, path-like user names) | Allow-list validation of every field on input and on load from disk; argparse range checks for numeric options |
 
-## Implementation status (Checkpoint 2)
+## 5. Access-control threats (added in Checkpoint 3)
+
+| # | Threat | Mitigation |
+|---|--------|------------|
+| A1 | A user opens or modifies another user's vault (e.g. via `--vault ../bob/vault.json`) | Vault owner is stored in the header and bound into the GCM AAD; `unlock` refuses a non-owner before prompting, and editing the owner field breaks decryption |
+| A2 | A record operation bypasses the ownership check | All record operations live in `Vault` and take the acting user; the CLI only uses `Session` methods. Every operation is covered by a test that a non-owner is denied and nothing changes |
+| A3 | Repudiation / undetected misuse | Structured audit log of unlocks (success/failure), record operations, access denials and errors, without secrets |
+
+## Implementation status (Checkpoint 3)
 
 | Threat | Status |
 |---|---|
-| M1, M3, M4, S1–S7, I1, I3–I6 | Implemented and covered by tests |
+| M1, M3, M4, S1–S7, I1, I3–I7, A1–A3 | Implemented and covered by tests |
 | M2 | Basic policy implemented (≥ 12 chars, not repetitive); zxcvbn estimator planned |
 | I2 | Implemented (default 20 s, Ctrl+C clears immediately) |
-| V1 | Partially implemented: master password and key held in `bytearray` and zeroed; `str` copies remain (accepted limitation) |
-| V2 | Planned (core dumps / `mlock`) |
+| V1 | Implemented as far as Python allows: master password and key held in `bytearray`, zeroed on every path (tested), key `mlock`ed best effort; `str` copies of entries remain (accepted limitation) |
+| V2 | Implemented: core dumps disabled; non-dumpable on Linux. A root-level debugger is out of scope |
 | V3 | Implemented (process-per-command; key wiped in `finally`) |
 | M5 | N/A (no network service) |
 

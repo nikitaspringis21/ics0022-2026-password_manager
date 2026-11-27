@@ -12,9 +12,12 @@ from tests.conftest import fast_params
 KEY = os.urandom(32)
 
 
+U = "alice"
+
+
 def _vault():
-    v = Vault()
-    v.add_entry(Entry(title="GitHub", username="alice", password="hunter2-plaintext"))
+    v = Vault(owner=U)
+    v.add_entry(U, Entry(title="GitHub", username="octocat", password="hunter2-plaintext"))
     return v
 
 
@@ -22,12 +25,12 @@ def test_seal_unseal_roundtrip():
     params = fast_params()
     env = _vault().seal(KEY, params)
     v = Vault.unseal(KEY, env)
-    assert v.get_entry("GitHub").password == "hunter2-plaintext"
+    assert v.get_entry(U, "GitHub").password == "hunter2-plaintext"
 
 
 def test_envelope_contains_no_plaintext():
     text = json.dumps(_vault().seal(KEY, fast_params()))
-    for s in ("hunter2", "GitHub", "alice"):
+    for s in ("hunter2", "GitHub", "octocat"):
         assert s not in text
 
 
@@ -56,15 +59,15 @@ def test_malformed_envelope_gives_vault_error(mutate):
 def test_duplicate_and_empty_rejected():
     v = _vault()
     with pytest.raises(VaultError):
-        v.add_entry(Entry(title="GitHub", username="", password="x"))
+        v.add_entry(U, Entry(title="GitHub", username="", password="x"))
     with pytest.raises(VaultError):
-        v.add_entry(Entry(title="Other", username="", password=""))
+        v.add_entry(U, Entry(title="Other", username="", password=""))
     with pytest.raises(VaultError):
-        v.add_entry(Entry(title="  ", username="", password="x"))
+        v.add_entry(U, Entry(title="  ", username="", password="x"))
 
 
 def test_delete_and_list():
     v = _vault()
-    assert v.list_titles() == ["GitHub"]
-    assert v.delete_entry("GitHub") is True
-    assert v.delete_entry("GitHub") is False
+    assert v.list_titles(U) == ["GitHub"]
+    assert v.delete_entry(U, "GitHub") is True
+    assert v.delete_entry(U, "GitHub") is False

@@ -8,3 +8,4 @@ vault.json
 *.vault.json
 .vault-*.tmp
 .env
+*.log

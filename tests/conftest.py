@@ -14,6 +14,7 @@ from pwmanager.crypto import kdf
 from pwmanager.vault import session as sessionmod
 
 MASTER = "correct horse battery staple"
+USER = "alice"
 
 
 def fast_params() -> kdf.KdfParams:
@@ -48,5 +49,5 @@ def vault_path(tmp_path):
 @pytest.fixture
 def new_vault(vault_path, prompts):
     prompts.extend([MASTER, MASTER])
-    sessionmod.create_vault(vault_path)
+    sessionmod.create_vault(vault_path, USER)
     return vault_path

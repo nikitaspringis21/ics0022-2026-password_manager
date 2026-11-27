@@ -1,15 +1,17 @@
 # Secure Password Manager
 
 A local-first, offline CLI password manager, built as coursework for
-*Secure Programming* (ICS0022). This repository is at **Checkpoint 2**:
-core requirements implemented. See
-[`docs/progress-checkpoint2.md`](docs/progress-checkpoint2.md) for the
-progress note.
+*Secure Programming* (ICS0022). This repository is at **Checkpoint 3**
+(near-final, feature-complete). See
+[`docs/progress-checkpoint3.md`](docs/progress-checkpoint3.md) for the
+progress note and [`docs/report-draft.md`](docs/report-draft.md) for the
+draft report.
 
 ## Scope
 
 In scope:
-- A single-user, single-vault, local CLI tool (no network, no sync).
+- A local CLI tool (no network, no sync); one vault per user, with the
+  owner enforced on every record operation.
 - Master-password-derived encryption of a vault file on disk
   (Argon2id → AES-256-GCM).
 - Basic CRUD on password entries (add / get / show / list / delete).
@@ -35,13 +37,28 @@ Full design detail:
 | `pwmanager show <title>` | working | Show username/URL/notes/timestamps — password is masked |
 | `pwmanager list` | working | List entry titles |
 | `pwmanager delete <title>` | working | Remove an entry (asks for confirmation; `-y` to skip) |
-| change master password | planned | Checkpoint 3 |
-| edit entry | planned | Checkpoint 3 |
+| `pwmanager edit <title>` | working | Change `--new-title`, `--username`, `--url`, `--notes`; `--password` (prompted) or `--generate` |
+| `pwmanager change-master` | working | Change the master password; the vault is re-encrypted with a new salt and key |
 
 **Passwords are never printed to the terminal.** There is deliberately
 no `--show`/`--reveal` option. Every command that reads the vault asks
 for the master password; the vault is decrypted only if it is correct
 (3 attempts per command).
+
+**Users.** Every vault has an owner (`--user NAME`, default: your OS
+login name). Only the owner can unlock it, and each entry operation checks
+that the entry belongs to the acting user.
+
+**Input validation.** All fields are validated before use: title 1–100
+chars, username ≤ 256, password ≤ 1024, URL must be `http(s)://` (≤ 2048),
+notes ≤ 4096; control characters are rejected (notes may contain
+newlines).
+
+**Audit log.** Security events (unlock success/failure, entry
+added/viewed/copied/updated/deleted, access denied, errors) are written
+as JSON Lines to a file next to the vault (`vault.json` → `vault.log`,
+permissions `0600`). Passwords, titles, usernames and URLs are never
+logged; entries are identified by a random UUID.
 
 ## Build & run (clean machine)
 
@@ -69,13 +86,16 @@ pwmanager add "GitHub" --username alice --url https://github.com
 pwmanager add "Email" --username alice@example.com --generate
 pwmanager list
 pwmanager show "GitHub"                          # password shown as ********
+pwmanager edit "GitHub" --url https://github.com/login --password
 pwmanager get "GitHub"                           # copied, cleared after 20 s
 pwmanager delete "GitHub"
+pwmanager change-master
 ```
 
 By default the vault is `./vault.json` (git-ignored). Pass
 `--vault /path/to/file.json` **before** the command to use another file,
-e.g. `pwmanager --vault ~/secrets.json list`.
+e.g. `pwmanager --vault ~/secrets.json list`. `--user NAME` goes in the same
+place.
 
 ### Clipboard support
 
@@ -93,12 +113,17 @@ e.g. `pwmanager --vault ~/secrets.json list`.
 pytest            # from the repository root, inside the venv
 ```
 
-49 tests cover the crypto core (Argon2id determinism and parameter
+131 tests cover the crypto core (Argon2id determinism and parameter
 bounds, AES-GCM round-trip, wrong key / tamper / AAD detection, nonce
 uniqueness), vault seal/unseal and malformed-file handling, master
-password authentication (correct, wrong ×3, retry, weak password,
-key wiping on lock), storage (0600 permissions, atomic writes), and the
-CLI — including a check that no command ever outputs a stored password.
+password authentication, **input-validation edge cases** (empty, too
+long, control characters, escape sequences, bad URL schemes, NUL bytes,
+Unicode normalisation), **per-user access control** on every record
+operation, the **audit log** (expected events, no secrets, `0600`),
+**memory handling** (password/key buffers wiped on success and failure
+paths, key wiped on lock and master change, core dumps disabled, `mlock`),
+storage, and the CLI — including a check that no command ever outputs a
+stored password and that unexpected errors print no traceback.
 
 ## Project layout
 
@@ -107,5 +132,5 @@ See the "Repository layout" section of
 
 ## Status
 
-Checkpoint 2: core requirements implemented and tested. Not yet
+Checkpoint 3: feature-complete and tested; report in draft. Not yet
 independently audited; not recommended for real secrets.

@@ -1,4 +1,4 @@
-# Architecture (updated for Checkpoint 2)
+# Architecture (updated for Checkpoint 3)
 
 ## 1. Overview
 
@@ -13,7 +13,7 @@ sees plaintext.
 ```mermaid
 flowchart TB
     subgraph Interface["Interface Layer (cli.py)"]
-        CLI[CLI commands: init, add, get, show, list, delete]
+        CLI[CLI commands: init, add, get, show, list, delete, edit, change-master]
     end
 
     subgraph UserMgmt["User Management Module"]
@@ -74,16 +74,31 @@ Responsible for master-password handling and session state:
 - Master-password policy at `init`; up to 3 unlock attempts per command.
 - Single choke point for secret input (`prompt_secret`), which the CLI
   also uses for entry passwords, so tests can script it.
+- Carries the acting **user**; all record operations (`add`, `get`,
+  `update`, `delete`, `list_titles`) go through `Session`, which passes
+  that user to the Vault's access checks and writes an audit event.
+- `change_master_password` re-encrypts the vault under a new salt/key.
 ### 2.3 Vault module (`pwmanager/vault/vault.py`)
 
-The domain layer: a `Vault` holds a list of `Entry` objects
-(`title`, `username`, `password`, `url`, `notes`, timestamps). It exposes
-`add_entry`, `get_entry`, `list_entries`, `delete_entry`, and
+The domain layer: a `Vault` has an `owner` and holds a list of `Entry`
+objects (`title`, `username`, `password`, `url`, `notes`, `owner`,
+timestamps). It exposes `add_entry`, `get_entry`, `update_entry`,
+`list_titles`, `delete_entry` — each taking the acting user and
+enforcing ownership — and
 `to_bytes()` / `from_bytes()` for (de)serialising the entry list to/from
 JSON *before* encryption. The vault module calls the crypto module to
 seal/unseal itself; it never writes to disk directly.
 
-### 2.4 Storage layer (`pwmanager/storage/file_storage.py`)
+### 2.4 Cross-cutting modules
+
+- `pwmanager/validation.py` — allow-list validation/normalisation of
+  every field; used by the CLI and by `Entry.validate()` / `from_dict()`.
+- `pwmanager/audit.py` — structured JSON-Lines audit log with an
+  allow-list of fields (no secrets, entries by UUID only).
+- `pwmanager/crypto/memutil.py` — `zero`, `mlock`/`munlock`,
+  `disable_core_dumps`.
+
+### 2.5 Storage layer (`pwmanager/storage/file_storage.py`)
 
 Responsible only for durable, safe persistence of the **opaque envelope**
 produced by the crypto module:
@@ -120,13 +135,18 @@ password-manager/
 │   ├── architecture.md
 │   ├── threat-model.md
 │   └── design-decisions.md
-│   └── progress-checkpoint2.md
+│   ├── progress-checkpoint2.md
+│   ├── progress-checkpoint3.md
+│   └── report-draft.md
 ├── src/pwmanager/
 │   ├── __init__.py
-│   ├── models.py            # Entry dataclass
+│   ├── models.py            # Entry dataclass + validate()
+│   ├── validation.py        # input validation / sanitisation
+│   ├── audit.py             # structured JSON audit log
 │   ├── crypto/
 │   │   ├── kdf.py           # Argon2id key derivation
-│   │   └── cipher.py        # AES-256-GCM seal/unseal
+│   │   ├── cipher.py        # AES-256-GCM seal/unseal
+│   │   └── memutil.py       # zero / mlock / disable core dumps
 │   ├── vault/
 │   │   ├── vault.py         # Entry list <-> plaintext bytes, business logic
 │   │   └── session.py       # master password verification, session/lock state
@@ -140,5 +160,9 @@ password-manager/
     ├── test_vault_roundtrip.py
     ├── test_session.py       # master password authentication
     ├── test_storage.py
-    └── test_cli.py           # incl. "never prints a password" check
+    ├── test_cli.py           # incl. "never prints a password" check
+    ├── test_validation.py    # input-validation edge cases
+    ├── test_access_control.py
+    ├── test_audit.py         # structured log, no secrets in log
+    └── test_memory.py        # buffer wiping, core dumps, mlock
 ```

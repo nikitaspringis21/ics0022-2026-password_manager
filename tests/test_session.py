@@ -2,12 +2,12 @@ import pytest
 
 from pwmanager.vault import session as sessionmod
 from pwmanager.vault.vault import VaultError
-from tests.conftest import MASTER
+from tests.conftest import MASTER, USER
 
 
 def test_unlock_with_correct_password(new_vault, prompts):
     prompts.append(MASTER)
-    sess = sessionmod.unlock(new_vault)
+    sess = sessionmod.unlock(new_vault, USER)
     assert sess.vault.entries == []
     sess.lock()
 
@@ -15,18 +15,18 @@ def test_unlock_with_correct_password(new_vault, prompts):
 def test_wrong_password_never_unlocks(new_vault, prompts):
     prompts.extend(["wrong-1", "wrong-2", "wrong-3"])
     with pytest.raises(sessionmod.AuthenticationError):
-        sessionmod.unlock(new_vault)
+        sessionmod.unlock(new_vault, USER)
     assert prompts == []  # exactly 3 attempts used
 
 
 def test_retry_then_success(new_vault, prompts):
     prompts.extend(["typo", MASTER])
-    sessionmod.unlock(new_vault).lock()
+    sessionmod.unlock(new_vault, USER).lock()
 
 
 def test_lock_wipes_key_and_entries(new_vault, prompts):
     prompts.append(MASTER)
-    sess = sessionmod.unlock(new_vault)
+    sess = sessionmod.unlock(new_vault, USER)
     key = sess._key
     sess.lock()
     assert key == bytearray(len(key)) and sess.locked
@@ -38,18 +38,18 @@ def test_lock_wipes_key_and_entries(new_vault, prompts):
 def test_weak_master_password_rejected(vault_path, prompts, weak):
     prompts.extend([weak, weak])
     with pytest.raises(VaultError):
-        sessionmod.create_vault(vault_path)
+        sessionmod.create_vault(vault_path, USER)
 
 
 def test_mismatched_confirmation_rejected(vault_path, prompts):
     prompts.extend([MASTER, MASTER + "x"])
     with pytest.raises(VaultError):
-        sessionmod.create_vault(vault_path)
+        sessionmod.create_vault(vault_path, USER)
 
 
 def test_init_refuses_to_overwrite(new_vault, prompts):
     with pytest.raises(VaultError):
-        sessionmod.create_vault(new_vault)
+        sessionmod.create_vault(new_vault, USER)
 
 
 def test_zero_wipes_original_buffer():

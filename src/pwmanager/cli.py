@@ -8,24 +8,33 @@ Design rules (threat-model.md, M3/M4/I1-I4):
   prints entry metadata with the password masked.
 - Text that came out of the vault (titles, usernames, notes) is
   sanitised before printing so it cannot inject terminal escape codes.
+- Every field is validated (validation.py) and every record operation
+  goes through the access-controlled, audited Session methods.
+- Errors are reported with generic messages; unexpected exceptions never
+  print a traceback (which could contain secrets from local variables).
 """
 from __future__ import annotations
 
 import argparse
+import getpass
+import logging
 import secrets
 import string
 import sys
 import time
 
-from pwmanager import __version__
+from pwmanager import __version__, audit
 from pwmanager.crypto.cipher import DecryptionError
+from pwmanager.crypto.memutil import disable_core_dumps
 from pwmanager.models import Entry
 from pwmanager.storage.file_storage import StorageError, permissions_too_open
 from pwmanager.vault import session as sessionmod
+from pwmanager.validation import USERNAME_RE, ValidationError
 from pwmanager.vault.vault import VaultError
 
 DEFAULT_VAULT_PATH = "vault.json"
 DEFAULT_CLIPBOARD_SECONDS = 20
+MAX_CLIPBOARD_SECONDS = 600
 MASK = "********"
 
 GEN_ALPHABET = string.ascii_letters + string.digits + "!#$%&()*+,-./:;<=>?@[]^_{|}~"
@@ -57,11 +66,42 @@ def generate_password(length: int = GEN_DEFAULT_LEN) -> str:
             return pw
 
 
-def _unlock(path: str) -> sessionmod.Session:
-    if permissions_too_open(path):
-        print(f"Warning: {path!r} is readable by other users; run `chmod 600 {path}`.",
+def default_user() -> str:
+    """OS login name if it is a valid vault user name, else "user"."""
+    try:
+        name = getpass.getuser()
+    except Exception:
+        return "user"
+    return name if USERNAME_RE.fullmatch(name) else "user"
+
+
+def _int_in_range(lo: int, hi: int):
+    """argparse `type=` that rejects non-integers and out-of-range values."""
+    def parse(text: str) -> int:
+        try:
+            value = int(text, 10)
+        except ValueError:
+            raise argparse.ArgumentTypeError("must be a whole number") from None
+        if not lo <= value <= hi:
+            raise argparse.ArgumentTypeError(f"must be between {lo} and {hi}")
+        return value
+    return parse
+
+
+def _unlock(args: argparse.Namespace) -> sessionmod.Session:
+    if permissions_too_open(args.vault):
+        print(f"Warning: {args.vault!r} is readable by other users; run `chmod 600 {args.vault}`.",
               file=sys.stderr)
-    return sessionmod.unlock(path)
+    return sessionmod.unlock(args.vault, args.user)
+
+
+def _prompt_entry_password(title: str) -> str:
+    pw = sessionmod.prompt_secret(f"Password for {safe(title)!r}: ")
+    if not pw:
+        raise VaultError("Entry password must not be empty.")
+    if sessionmod.prompt_secret("Confirm password: ") != pw:
+        raise VaultError("Passwords did not match.")
+    return pw
 
 
 def _copy_with_autoclear(secret: str, seconds: int) -> None:
@@ -103,27 +143,26 @@ def _cmd_init(args: argparse.Namespace) -> int:
     print(f"Creating a new vault at {args.vault!r}.")
     print(f"Choose a master password of at least {sessionmod.MIN_MASTER_PASSWORD_LEN} "
           "characters. It cannot be recovered if lost.")
-    sessionmod.create_vault(args.vault)
+    sessionmod.create_vault(args.vault, args.user)
     print(f"Initialised a new vault at {args.vault!r}.")
     return 0
 
 
 def _cmd_add(args: argparse.Namespace) -> int:
-    sess = _unlock(args.vault)
+    # Validate the non-secret fields before asking for any password.
+    Entry(title=args.title, username=args.username, password="x",
+          url=args.url, notes=args.notes).validate()
+    sess = _unlock(args)
     try:
-        if sess.vault.get_entry(args.title) is not None:
+        if sess.get(args.title, purpose="exists") is not None:
             raise VaultError(f"An entry titled {safe(args.title)!r} already exists.")
         if args.generate:
             entry_password = generate_password(args.length)
         else:
-            entry_password = sessionmod.prompt_secret(f"Password for {safe(args.title)!r}: ")
-            if not entry_password:
-                raise VaultError("Entry password must not be empty.")
-            if sessionmod.prompt_secret("Confirm password: ") != entry_password:
-                raise VaultError("Passwords did not match.")
+            entry_password = _prompt_entry_password(args.title)
         entry = Entry(title=args.title, username=args.username, password=entry_password,
                       url=args.url, notes=args.notes)
-        sess.vault.add_entry(entry)
+        sess.add(entry)
         sess.save(args.vault)
         suffix = " with a generated password (use `get` to copy it)" if args.generate else ""
         print(f"Added {safe(args.title)!r}{suffix}.")
@@ -133,9 +172,9 @@ def _cmd_add(args: argparse.Namespace) -> int:
 
 
 def _cmd_get(args: argparse.Namespace) -> int:
-    sess = _unlock(args.vault)
+    sess = _unlock(args)
     try:
-        entry = sess.vault.get_entry(args.title)
+        entry = sess.get(args.title, purpose="copied")
         if entry is None:
             print(f"No entry titled {safe(args.title)!r}.", file=sys.stderr)
             return 1
@@ -147,9 +186,9 @@ def _cmd_get(args: argparse.Namespace) -> int:
 
 
 def _cmd_show(args: argparse.Namespace) -> int:
-    sess = _unlock(args.vault)
+    sess = _unlock(args)
     try:
-        entry = sess.vault.get_entry(args.title)
+        entry = sess.get(args.title, purpose="viewed")
         if entry is None:
             print(f"No entry titled {safe(args.title)!r}.", file=sys.stderr)
             return 1
@@ -164,9 +203,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    sess = _unlock(args.vault)
+    sess = _unlock(args)
     try:
-        titles = sess.vault.list_titles()
+        titles = sess.list_titles()
         if not titles:
             print("(vault is empty)")
         for title in sorted(titles, key=str.casefold):
@@ -177,9 +216,9 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_delete(args: argparse.Namespace) -> int:
-    sess = _unlock(args.vault)
+    sess = _unlock(args)
     try:
-        if sess.vault.get_entry(args.title) is None:
+        if sess.get(args.title, purpose="exists") is None:
             print(f"No entry titled {safe(args.title)!r}.", file=sys.stderr)
             return 1
         if not args.yes:
@@ -187,9 +226,43 @@ def _cmd_delete(args: argparse.Namespace) -> int:
             if answer.strip().lower() not in ("y", "yes"):
                 print("Cancelled.")
                 return 1
-        sess.vault.delete_entry(args.title)
+        sess.delete(args.title)
         sess.save(args.vault)
         print(f"Deleted {safe(args.title)!r}.")
+        return 0
+    finally:
+        sess.lock()
+
+
+def _cmd_edit(args: argparse.Namespace) -> int:
+    changes = {k: v for k, v in (("title", args.new_title), ("username", args.username),
+                                 ("url", args.url), ("notes", args.notes)) if v is not None}
+    if not changes and not (args.password or args.generate):
+        raise VaultError("Nothing to change (see `pwmanager edit --help`).")
+    sess = _unlock(args)
+    try:
+        if sess.get(args.title, purpose="exists") is None:
+            print(f"No entry titled {safe(args.title)!r}.", file=sys.stderr)
+            return 1
+        if args.generate:
+            changes["password"] = generate_password(args.length)
+        elif args.password:
+            changes["password"] = _prompt_entry_password(args.title)
+        entry = sess.update(args.title, **changes)
+        sess.save(args.vault)
+        print(f"Updated {safe(entry.title)!r} ({', '.join(sorted(changes))}).")
+        return 0
+    finally:
+        sess.lock()
+
+
+def _cmd_change_master(args: argparse.Namespace) -> int:
+    sess = _unlock(args)
+    try:
+        print(f"Choose a new master password of at least "
+              f"{sessionmod.MIN_MASTER_PASSWORD_LEN} characters.")
+        sess.change_master_password(args.vault)
+        print("Master password changed; the vault was re-encrypted with a new key.")
         return 0
     finally:
         sess.lock()
@@ -201,6 +274,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pwmanager", description="Secure local password manager")
     parser.add_argument("--vault", default=DEFAULT_VAULT_PATH,
                         help=f"Path to the vault file (default: {DEFAULT_VAULT_PATH})")
+    parser.add_argument("--user", default=default_user(),
+                        help="Vault owner name (default: your OS login name)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -214,13 +289,13 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Non-secret notes (visible in shell history; don't put secrets here)")
     p_add.add_argument("--generate", action="store_true",
                        help="Generate a random password instead of prompting for one")
-    p_add.add_argument("--length", type=int, default=GEN_DEFAULT_LEN,
+    p_add.add_argument("--length", type=_int_in_range(GEN_MIN_LEN, GEN_MAX_LEN), default=GEN_DEFAULT_LEN,
                        help=f"Length for --generate (default {GEN_DEFAULT_LEN})")
     p_add.set_defaults(func=_cmd_add)
 
     p_get = sub.add_parser("get", help="Copy an entry's password to the clipboard")
     p_get.add_argument("title")
-    p_get.add_argument("--clear-after", type=int, default=DEFAULT_CLIPBOARD_SECONDS, metavar="SECONDS",
+    p_get.add_argument("--clear-after", type=_int_in_range(0, MAX_CLIPBOARD_SECONDS), default=DEFAULT_CLIPBOARD_SECONDS, metavar="SECONDS",
                        help=f"Clear the clipboard after this many seconds (default "
                             f"{DEFAULT_CLIPBOARD_SECONDS}; 0 disables)")
     p_get.set_defaults(func=_cmd_get)
@@ -236,20 +311,54 @@ def build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("-y", "--yes", action="store_true", help="Don't ask for confirmation")
     p_del.set_defaults(func=_cmd_delete)
 
+    p_edit = sub.add_parser("edit", help="Change an entry's fields")
+    p_edit.add_argument("title")
+    p_edit.add_argument("--new-title")
+    p_edit.add_argument("--username")
+    p_edit.add_argument("--url")
+    p_edit.add_argument("--notes")
+    pw_group = p_edit.add_mutually_exclusive_group()
+    pw_group.add_argument("--password", action="store_true",
+                          help="Prompt for a new password (never given as an argument)")
+    pw_group.add_argument("--generate", action="store_true", help="Generate a new random password")
+    p_edit.add_argument("--length", type=_int_in_range(GEN_MIN_LEN, GEN_MAX_LEN),
+                        default=GEN_DEFAULT_LEN, help="Length for --generate")
+    p_edit.set_defaults(func=_cmd_edit)
+
+    sub.add_parser("change-master", help="Change the master password (re-encrypts the vault)"
+                   ).set_defaults(func=_cmd_change_master)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    disable_core_dumps()
+    try:
+        audit.configure(args.vault)
+    except OSError:
+        print("Warning: could not open the audit log.", file=sys.stderr)
     try:
         return args.func(args)
-    except (VaultError, DecryptionError, StorageError, ClipboardError) as exc:
+    except (VaultError, DecryptionError, StorageError, ClipboardError, ValidationError) as exc:
+        audit.event("command_failed", logging.WARNING, user=args.user,
+                    reason=args.command, error_type=type(exc).__name__)
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     except (KeyboardInterrupt, EOFError):
         print("\nAborted.", file=sys.stderr)
         return 130
+    except Exception as exc:
+        # Fail closed and quietly: a traceback could expose secrets held in
+        # local variables. Only the exception *type* is logged.
+        audit.event("internal_error", logging.ERROR, user=args.user,
+                    reason=args.command, error_type=type(exc).__name__)
+        print("Error: an unexpected internal error occurred (details withheld for "
+              "security).", file=sys.stderr)
+        return 2
+    finally:
+        audit.close()
 
 
 if __name__ == "__main__":
