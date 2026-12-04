@@ -15,16 +15,21 @@ import sys
 from dataclasses import dataclass
 from typing import Optional
 
+from zxcvbn import zxcvbn
+
 from pwmanager import audit
 from pwmanager.crypto import kdf
 from pwmanager.crypto.cipher import DecryptionError
 from pwmanager.crypto.memutil import mlock, munlock, zero
 from pwmanager.models import Entry
-from pwmanager.storage.file_storage import load_envelope, save_envelope, vault_exists
+from pwmanager.storage.file_storage import (UnsafeVaultFileError, load_envelope, save_envelope,
+                                            vault_exists)
 from pwmanager.validation import ValidationError, check_master_password_length, clean_user
 from pwmanager.vault.vault import AccessDeniedError, Vault, VaultError
 
 MIN_MASTER_PASSWORD_LEN = 12
+MIN_ZXCVBN_SCORE = 3  # 0-4; 3 = "safely unguessable" (~10^10 guesses)
+ZXCVBN_MAX_LEN = 72   # zxcvbn refuses longer input
 MAX_UNLOCK_ATTEMPTS = 3
 
 
@@ -137,8 +142,10 @@ def prompt_secret(prompt: str) -> str:
 
 
 def check_master_password_strength(pw: str) -> None:
-    """Minimal policy for M2. Rejects short or single-character-class
-    passwords; a full entropy estimator (zxcvbn) is planned."""
+    """Policy for M2: minimum length, not too repetitive, and a zxcvbn
+    score of at least MIN_ZXCVBN_SCORE. Only the first ZXCVBN_MAX_LEN
+    characters are scored (a lower bound on the real strength). Error
+    messages show zxcvbn's generic warning, never the password."""
     if len(pw) < MIN_MASTER_PASSWORD_LEN:
         raise VaultError(
             f"Master password must be at least {MIN_MASTER_PASSWORD_LEN} characters "
@@ -146,6 +153,11 @@ def check_master_password_strength(pw: str) -> None:
         )
     if len(set(pw)) < 4:
         raise VaultError("Master password is too repetitive.")
+    result = zxcvbn(pw[:ZXCVBN_MAX_LEN])
+    if result["score"] < MIN_ZXCVBN_SCORE:
+        warning = result["feedback"]["warning"] or "It would be easy to guess."
+        raise VaultError(f"Master password is too weak: {warning} "
+                         "Try a passphrase of several random words.")
 
 
 def prompt_master_password(confirm: bool = False, label: str = "Master password: ") -> bytearray:
@@ -195,9 +207,14 @@ def unlock(path: str, user: str, attempts: int = MAX_UNLOCK_ATTEMPTS) -> Session
     try costs a full Argon2id derivation, which is the real brute-force
     throttle). A user who doesn't own the vault is refused before any
     password is asked for; the owner field is also bound into the GCM
-    AAD, so editing it on disk makes decryption fail."""
+    AAD, so editing it on disk makes decryption fail. On POSIX a vault
+    file that is a symlink or owned by another OS user is refused too."""
     user = _check_user(user)
-    envelope = load_envelope(path)  # StorageError if missing / not JSON
+    try:
+        envelope = load_envelope(path)  # StorageError if missing / unsafe / not JSON
+    except UnsafeVaultFileError:
+        audit.event("access_denied", logging.WARNING, user=user, reason="vault_file")
+        raise
     try:
         params = kdf.KdfParams.from_dict(envelope.get("kdf") if isinstance(envelope, dict) else None)
     except kdf.KdfParamsError as exc:

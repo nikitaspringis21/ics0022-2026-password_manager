@@ -1,8 +1,9 @@
-# Design Decisions (updated for Checkpoint 3)
+# Design Decisions (final submission, v1.0.0)
 
-These are starting points for Checkpoint 1, chosen for being
-well-vetted, boring, and easy to justify — not novel. They can be
-revisited once encryption/decryption is implemented and reviewed.
+These are the final design decisions of the submitted version (1.0.0).
+The cryptographic choices were made in Checkpoint 1 for being
+well-vetted, boring and easy to justify — not novel — and have been
+kept unchanged since; later sections record what each checkpoint added.
 
 ## 1. Cryptographic scheme
 
@@ -117,7 +118,36 @@ possible future iteration once the basic scheme is reviewed.
 - **Unexpected exceptions** are caught at the top level and reported
   generically (exit code 2); only the exception *type* is logged.
 
-## 5. Open questions / future work
+## 5. Final submission
+
+Small hardening changes only; the crypto scheme and vault format (v2)
+are unchanged.
+
+1. **Audit log hardening.** The log is opened with `O_NOFOLLOW` (where
+   the OS has it) and written through that same file descriptor, so a
+   planted `vault.log` symlink cannot redirect writes; if the open
+   fails, the CLI prints the generic "could not open the audit log"
+   warning and continues without logging. Every record now carries a
+   random per-invocation `session_id` (uuid4 hex), added to the field
+   allow-list.
+2. **Vault file ownership / symlink check (POSIX).** Before reading,
+   `load_envelope` refuses a vault that is a symlink (`os.lstat`) or
+   whose `st_uid` differs from `os.getuid()`, raising a generic
+   `StorageError`; `unlock` logs `access_denied` (reason `vault_file`).
+   The file is then opened with `O_NOFOLLOW`. Skipped on Windows.
+3. **Clipboard minimum timeout.** `--clear-after` is now 5–600 s
+   (previously 0–600 with 0 disabling auto-clear); auto-clear can no
+   longer be turned off.
+4. **Master password strength.** `zxcvbn` is a dependency; after the
+   existing length/repetition rules, a zxcvbn score below 3 is rejected
+   with zxcvbn's generic feedback warning (never the password). Only
+   the first 72 characters are scored (zxcvbn's input limit), which
+   gives a lower bound on strength.
+
+Measured KDF cost is in [`benchmark.md`](benchmark.md)
+(`scripts/benchmark_kdf.py`).
+
+## 6. Open questions / future work
 
 - Whether to support a short-lived unlocked daemon (would reopen the
   "long-lived key in memory" tradeoffs in the threat model). The

@@ -1,4 +1,4 @@
-# Architecture (updated for Checkpoint 3)
+# Architecture (final submission, v1.0.0)
 
 ## 1. Overview
 
@@ -71,7 +71,8 @@ Responsible for master-password handling and session state:
 - Holding the *derived key* (not the password) in memory for the duration
   of an unlocked session.
 - Enforcing lock/auto-lock and clearing the key from memory on lock/exit.
-- Master-password policy at `init`; up to 3 unlock attempts per command.
+- Master-password policy at `init` / `change-master` (length, repetition,
+  zxcvbn score ≥ 3); up to 3 unlock attempts per command.
 - Single choke point for secret input (`prompt_secret`), which the CLI
   also uses for entry passwords, so tests can script it.
 - Carries the acting **user**; all record operations (`add`, `get`,
@@ -94,7 +95,8 @@ seal/unseal itself; it never writes to disk directly.
 - `pwmanager/validation.py` — allow-list validation/normalisation of
   every field; used by the CLI and by `Entry.validate()` / `from_dict()`.
 - `pwmanager/audit.py` — structured JSON-Lines audit log with an
-  allow-list of fields (no secrets, entries by UUID only).
+  allow-list of fields (no secrets, entries by UUID only), a random
+  per-invocation `session_id`, opened with `O_NOFOLLOW`.
 - `pwmanager/crypto/memutil.py` — `zero`, `mlock`/`munlock`,
   `disable_core_dumps`.
 
@@ -110,6 +112,8 @@ produced by the crypto module:
 - Atomic writes (write to temp file, `fsync`, rename over the original) so
   a crash never leaves a half-written vault.
 - Restrictive file permissions (`0600`) on creation.
+- On POSIX, refuses to load a vault that is a symlink or owned by another
+  OS user (`UnsafeVaultFileError`); reads use `O_NOFOLLOW`.
 - No knowledge of what the ciphertext contains.
 
 ## 3. Data flow
@@ -134,10 +138,16 @@ password-manager/
 ├── docs/
 │   ├── architecture.md
 │   ├── threat-model.md
-│   └── design-decisions.md
+│   ├── design-decisions.md
+│   ├── user-manual.md        # installation, commands, exit codes, audit log
+│   ├── test-results.md       # pytest / bandit / pip-audit / manual checks
+│   ├── benchmark.md          # Argon2id timing (scripts/benchmark_kdf.py)
 │   ├── progress-checkpoint2.md
 │   ├── progress-checkpoint3.md
 │   └── report-draft.md
+├── scripts/
+│   ├── benchmark_kdf.py              # times kdf.derive_key, prints Markdown
+│   └── manual_security_checks.py     # drives the CLI through the manual test cases
 ├── src/pwmanager/
 │   ├── __init__.py
 │   ├── models.py            # Entry dataclass + validate()

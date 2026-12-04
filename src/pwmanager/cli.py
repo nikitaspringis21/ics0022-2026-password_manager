@@ -34,7 +34,7 @@ from pwmanager.vault.vault import VaultError
 
 DEFAULT_VAULT_PATH = "vault.json"
 DEFAULT_CLIPBOARD_SECONDS = 20
-MAX_CLIPBOARD_SECONDS = 600
+MIN_CLIPBOARD_SECONDS, MAX_CLIPBOARD_SECONDS = 5, 600
 MASK = "********"
 
 GEN_ALPHABET = string.ascii_letters + string.digits + "!#$%&()*+,-./:;<=>?@[]^_{|}~"
@@ -119,9 +119,6 @@ def _copy_with_autoclear(secret: str, seconds: int) -> None:
             "(Passwords are never printed to the terminal.)"
         ) from exc
 
-    if seconds <= 0:
-        print("Password copied to the clipboard (auto-clear disabled).")
-        return
     print(f"Password copied to the clipboard. It will be cleared in {seconds}s "
           "(press Ctrl+C to clear now).")
     try:
@@ -295,9 +292,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_get = sub.add_parser("get", help="Copy an entry's password to the clipboard")
     p_get.add_argument("title")
-    p_get.add_argument("--clear-after", type=_int_in_range(0, MAX_CLIPBOARD_SECONDS), default=DEFAULT_CLIPBOARD_SECONDS, metavar="SECONDS",
-                       help=f"Clear the clipboard after this many seconds (default "
-                            f"{DEFAULT_CLIPBOARD_SECONDS}; 0 disables)")
+    p_get.add_argument("--clear-after", type=_int_in_range(MIN_CLIPBOARD_SECONDS, MAX_CLIPBOARD_SECONDS),
+                       default=DEFAULT_CLIPBOARD_SECONDS, metavar="SECONDS",
+                       help=f"Clear the clipboard after this many seconds, "
+                            f"{MIN_CLIPBOARD_SECONDS}-{MAX_CLIPBOARD_SECONDS} (default "
+                            f"{DEFAULT_CLIPBOARD_SECONDS}); auto-clear cannot be disabled")
     p_get.set_defaults(func=_cmd_get)
 
     p_show = sub.add_parser("show", help="Show an entry's details (password masked)")

@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from pwmanager.vault import session as sessionmod
@@ -39,6 +41,21 @@ def test_weak_master_password_rejected(vault_path, prompts, weak):
     prompts.extend([weak, weak])
     with pytest.raises(VaultError):
         sessionmod.create_vault(vault_path, USER)
+
+
+@pytest.mark.parametrize("weak", ["password12345", "qwertyuiop123"])
+def test_common_master_password_rejected_by_zxcvbn(vault_path, prompts, capsys, weak):
+    prompts.extend([weak, weak])
+    with pytest.raises(VaultError, match="too weak") as exc:
+        sessionmod.create_vault(vault_path, USER)
+    assert weak not in str(exc.value)
+    assert not os.path.exists(vault_path)
+
+
+@pytest.mark.parametrize("strong", [MASTER, "orbit-lantern-quiver-mosaic-71",
+                                    "orbit-lantern-quiver-mosaic-71 " * 5])  # > zxcvbn's 72 cap
+def test_strong_passphrases_accepted(strong):
+    sessionmod.check_master_password_strength(strong)  # no error
 
 
 def test_mismatched_confirmation_rejected(vault_path, prompts):

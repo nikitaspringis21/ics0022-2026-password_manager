@@ -4,6 +4,7 @@ import os
 
 import pytest
 
+from pwmanager import audit, cli
 from pwmanager.crypto.cipher import DecryptionError
 from pwmanager.models import Entry
 from pwmanager.vault import session as sessionmod
@@ -96,3 +97,21 @@ def test_session_operations_use_session_user(new_vault, prompts):
     sess.lock()
     with pytest.raises(VaultError):
         sess.list_titles()  # locked session refuses all record operations
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ownership / symlinks")
+@pytest.mark.parametrize("kind", ["symlink", "other_uid"])
+def test_unsafe_vault_file_denied_and_logged(new_vault, prompts, monkeypatch, capsys, kind):
+    target = new_vault
+    if kind == "symlink":
+        target = new_vault + ".link.json"
+        os.symlink(new_vault, target)
+    else:
+        other_uid = os.getuid() + 1
+        monkeypatch.setattr(os, "getuid", lambda: other_uid)
+    assert cli.main(["--user", USER, "--vault", target, "list"]) == 1
+    assert prompts == []  # refused before any password was asked for
+    assert "regular file owned by you" in capsys.readouterr().err
+    with open(audit.log_path_for(target)) as f:
+        events = [json.loads(line) for line in f]
+    assert any(e["event"] == "access_denied" and e.get("reason") == "vault_file" for e in events)

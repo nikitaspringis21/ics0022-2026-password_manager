@@ -16,6 +16,10 @@ class StorageError(Exception):
     """The vault file could not be read or written. Generic messages only."""
 
 
+class UnsafeVaultFileError(StorageError):
+    """The vault path is a symlink or is owned by another OS user."""
+
+
 def save_envelope(path: str, envelope: dict) -> None:
     """Atomically write `envelope` to `path` with owner-only permissions.
 
@@ -38,11 +42,32 @@ def save_envelope(path: str, envelope: dict) -> None:
         raise
 
 
+def check_vault_file(path: str) -> None:
+    """POSIX only: refuse a vault that is a symlink or that belongs to a
+    different OS user, so a planted file or link can't be substituted
+    for ours (threat-model.md, S6). A missing file is left for
+    load_envelope to report."""
+    if os.name != "posix" or not hasattr(os, "getuid"):
+        return
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+        raise UnsafeVaultFileError(
+            "Refusing to open the vault file: it must be a regular file owned by you."
+        )
+
+
 def load_envelope(path: str) -> dict:
     """Read the envelope JSON. Raises StorageError (never a raw traceback)
-    if the file is missing, unreadable, or not JSON."""
+    if the file is missing, unreadable, unsafe (see check_vault_file) or
+    not JSON."""
+    check_vault_file(path)
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        # O_NOFOLLOW also closes the gap between the check and the open.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError as exc:
         raise StorageError(

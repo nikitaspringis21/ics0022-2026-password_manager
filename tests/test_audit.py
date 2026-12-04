@@ -66,3 +66,39 @@ def test_unknown_fields_are_dropped(tmp_path):
 def test_log_file_is_owner_only(new_vault, run):
     run("list")
     assert stat.S_IMODE(os.stat(audit.log_path_for(new_vault)).st_mode) == 0o600
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="needs O_NOFOLLOW")
+def test_symlinked_log_is_refused(new_vault, prompts, capsys, tmp_path):
+    target = tmp_path / "elsewhere.txt"
+    target.write_text("untouched\n")
+    log = audit.log_path_for(new_vault)
+    os.symlink(target, log)
+    prompts.append(MASTER)
+    assert cli.main(["--user", USER, "--vault", new_vault, "list"]) == 0  # still works
+    assert "could not open the audit log" in capsys.readouterr().err
+    assert target.read_text() == "untouched\n"
+    assert os.path.islink(log)
+
+
+def test_session_id_is_constant_within_one_run(new_vault, run):
+    run("list", then=[])
+    run("list", master="wrong-0", then=["wrong-1", "wrong-2"])
+    events = _events(new_vault)
+    first_run = [e for e in events if e["event"] == "unlock_success"][-1]["session_id"]
+    second_run = {e["session_id"] for e in events if e["event"] in ("unlock_failed",
+                                                                   "command_failed")}
+    assert len(first_run) == 32 and int(first_run, 16) >= 0
+    assert len(second_run) == 1 and first_run not in second_run
+    # every record written by a CLI run carries one
+    assert all(e.get("session_id") for e in events)
+
+
+def test_secrets_never_logged_with_session_id(new_vault, prompts, run):
+    assert run("add", "GitHub", "--username", "octocat", then=[ENTRY_PW, ENTRY_PW]) == 0
+    events = _events(new_vault)
+    add_run = {e["session_id"] for e in events if e["event"] in ("unlock_success", "entry_added")}
+    assert len(add_run) == 1
+    text = json.dumps(events)
+    for secret in (ENTRY_PW, MASTER, "GitHub", "octocat"):
+        assert secret not in text

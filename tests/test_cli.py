@@ -49,6 +49,12 @@ def test_get_copies_then_clears_clipboard(populated, prompts, clipboard):
     assert clipboard["value"] == ""        # and cleared afterwards
 
 
+@pytest.mark.parametrize("seconds", ["5", "600"])
+def test_clear_after_bounds_accepted_and_always_clears(populated, prompts, clipboard, seconds):
+    assert _run(populated, prompts, "get", "GitHub", "--clear-after", seconds) == 0
+    assert clipboard["seen"] == ENTRY_PW and clipboard["value"] == ""
+
+
 def test_get_without_clipboard_fails_without_printing(populated, prompts, monkeypatch, capsys):
     broken = types.SimpleNamespace(copy=lambda s: (_ for _ in ()).throw(RuntimeError("no backend")))
     monkeypatch.setitem(sys.modules, "pyperclip", broken)
@@ -141,7 +147,8 @@ def test_add_rejects_invalid_input_before_unlocking(new_vault, prompts, argv, ca
 
 @pytest.mark.parametrize("argv", [
     ["get", "X", "--clear-after", "-1"], ["get", "X", "--clear-after", "abc"],
-    ["get", "X", "--clear-after", "100000"], ["add", "X", "--generate", "--length", "5"],
+    ["get", "X", "--clear-after", "100000"], ["get", "X", "--clear-after", "0"],
+    ["get", "X", "--clear-after", "4"], ["get", "X", "--clear-after", "601"], ["add", "X", "--generate", "--length", "5"],
 ])
 def test_numeric_arguments_are_range_checked(new_vault, argv):
     with pytest.raises(SystemExit):
